@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
 import { auditDist, formatFindings } from './sourcemap-lib.mjs';
+import { auditPublishTree, resolvePublishPaths } from './sdk-publish-lib.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
@@ -121,6 +122,44 @@ if (!process.env.SMOKE_MODE) {
     `smoke OK [sourcemaps] — ${sourceMapAudit.jsFiles.length} script(s) under ${distRoot}: maps resolve, mappings locate original files/lines/columns, SDK sources embedded, no private-package source content.`,
   );
 
+  // Publish-scope gate. Everything above audits the raw build tree under
+  // dist/<version>; this block audits the tree the Dockerfile actually copies
+  // into /usr/share/nginx/html/sdk (apps/sdk/dist-publish, assembled by
+  // scripts/prepare-sdk-publish.mjs at the end of each production build). It
+  // is the check that answers what the public /sdk/ addresses deliver:
+  //  - dist/stats.html (visualizer report with the checkout's absolute
+  //    paths) and any other report must not be in the publish scope;
+  //  - only the current version's versioned tree may be delivered (old
+  //    dist/<old-version> directories left on disk stay out);
+  //  - the versioned and unversioned address sets must be the same files
+  //    with byte-identical contents (entries, chunks, CSS, icons chunk, maps);
+  //  - every delivered script's referenced map must resolve inside the tree;
+  //  - no delivered text artifact may embed this checkout's absolute path.
+  // Read-only: the gate never writes to dist or dist-publish and prints only
+  // paths/codes — never report or source contents.
+  const publishPaths = resolvePublishPaths({ version: pkgVersion });
+  const publishAudit = auditPublishTree(publishPaths.publishRoot, { version: pkgVersion });
+  if (publishAudit.findings.length > 0) {
+    console.error(
+      'SMOKE FAIL [publish] — the files the /sdk/ release would deliver failed the publication contract:',
+    );
+    for (const line of formatFindings(publishAudit.findings)) console.error(line);
+    console.error(
+      '   Rebuild with `pnpm build:sdk` and `pnpm build:sdk:iife` so prepare-sdk-publish.mjs reassembles',
+    );
+    console.error(
+      `   ${publishPaths.publishRoot}; the Dockerfile copies only that root to /usr/share/nginx/html/sdk.`,
+    );
+    process.exit(1);
+  }
+  const mirrorSummary = publishAudit.formats
+    .filter((f) => f.state === 'published')
+    .map((f) => `${f.format}:${f.files} file(s)`)
+    .join(', ');
+  console.log(
+    `smoke OK [publish] — ${publishAudit.fileCount} file(s) under ${publishPaths.publishRoot} (${mirrorSummary || 'no formats published'}); no stats report, no non-current version, no checkout absolute path; ${publishAudit.mirrorPairs} versioned/unversioned mirror pair(s) byte-identical; ${publishAudit.mapJsFiles} delivered script(s) have resolving maps.`,
+  );
+
   if (STATIC_ONLY) {
     console.log(`smoke OK [static] — ${bundleFiles.length} bundle files scanned.`);
     process.exit(0);
@@ -134,10 +173,16 @@ if (!process.env.SMOKE_MODE) {
   process.exit(0);
 }
 const NO_STORAGE = process.env.SMOKE_MODE === 'no-storage';
-const pkg = JSON.parse(readFileSync(join(HERE, '../package.json'), 'utf8'));
-const entry = join(HERE, `../dist/${pkg.version}/es2020/usertour.js`);
+// Boot the file the stable unversioned address `/sdk/es2020/usertour.js`
+// delivers — the es2020 mirror inside the assembled publish root — so the
+// chunk/graph and map resolution exercised here are exactly the delivery
+// tree the publish gate verified byte-for-byte against the versioned copy.
+const publishRoot = resolvePublishPaths().publishRoot;
+const entry = join(publishRoot, 'es2020', 'usertour.js');
 if (!existsSync(entry)) {
-  console.error(`smoke: missing ${entry} — build the es2020 target first.`);
+  console.error(
+    `smoke: missing ${entry} — run pnpm build:sdk (the build chain assembles the publish root via scripts/prepare-sdk-publish.mjs) first.`,
+  );
   process.exit(1);
 }
 

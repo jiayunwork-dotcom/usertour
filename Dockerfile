@@ -41,10 +41,13 @@ RUN pnpm build:web
 RUN pnpm build:sdk
 RUN pnpm build:sdk:iife
 
-# Copy SDK files to a known location
-RUN SDK_VERSION=$(node -e "console.log(require('./apps/sdk/package.json').version)") && \
-    mkdir -p /sdk-dist && \
-    cp -r apps/sdk/dist/$SDK_VERSION/* /sdk-dist/
+# The two SDK build scripts each run scripts/prepare-sdk-publish.mjs, which
+# assembles the exact /sdk/ document root under apps/sdk/dist-publish:
+#   <version>/es2020/** and <version>/legacy/**  (versioned addresses)
+#   es2020/** and legacy/**                      (byte-identical unversioned mirrors)
+# Only the current version's format trees are copied, so dist/stats.html (the
+# local visualizer report carrying the builder's checkout absolute paths) and
+# any older dist/<version> directories never reach the image.
 
 # Production stage
 FROM node:22.23-trixie-slim
@@ -62,10 +65,11 @@ RUN npm install -g pnpm@9.6.0 && \
 COPY nginx/nginx.conf /etc/nginx/nginx.conf
 COPY nginx/default.conf /etc/nginx/conf.d/default.conf
 
-# Copy web/sdk static files
+# Copy web/sdk static files. The SDK root is the assembled publish tree (see
+# prepare-sdk-publish.mjs); copying apps/sdk/dist wholesale would publish
+# dist/stats.html and every leftover version directory.
 COPY --from=builder /app/apps/web/dist /usr/share/nginx/html/web
-COPY --from=builder /app/apps/sdk/dist /usr/share/nginx/html/sdk
-COPY --from=builder /sdk-dist /usr/share/nginx/html/sdk
+COPY --from=builder /app/apps/sdk/dist-publish /usr/share/nginx/html/sdk
 
 # Copy server with workspace structure
 COPY --from=builder /app/node_modules ./node_modules
