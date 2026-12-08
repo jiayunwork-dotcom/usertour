@@ -40,6 +40,13 @@ import {
 import { UsertourURLMonitor } from '@/core/usertour-url-monitor';
 import { UsertourUIManager } from '@/core/usertour-ui-manager';
 import {
+  activateSdkEnv,
+  hasActiveSdkEnv,
+  resetSdkEnv,
+  resolveSdkEnv,
+  type SdkEnv,
+} from '@/core/usertour-env';
+import {
   autoBind,
   document,
   window,
@@ -140,6 +147,10 @@ export class UsertourCore extends Evented {
   // Identity token (customer-backend-signed JWT, ADR 0009) supplied by the
   // host app. Kept alongside the ids so reconnect handshakes re-present it.
   private identityToken: string | undefined;
+  // Endpoint configuration selected by the current init() round. Frozen until
+  // reset(): delayed stylesheet loads and socket reconnects read this, never
+  // the live window.USERTOURJS_ENV_VARS global.
+  private sdkEnv: SdkEnv | undefined;
 
   // === Private Properties ===
   private baseZIndex = WidgetZIndex.BASE;
@@ -188,15 +199,36 @@ export class UsertourCore extends Evented {
   // === Public API: Initialization ===
   /**
    * Initializes the application with the given options
+   *
+   * Endpoint configuration is resolved and validated only when a NEW round
+   * starts — the first init(), or any init() after reset() (an explicit
+   * reset(), or the token-change reset below). An init() while a round is
+   * active keeps that round's frozen config untouched even if
+   * window.USERTOURJS_ENV_VARS changed: a global swap takes effect only after
+   * reset() + init(). An invalid field on a fresh round throws before any
+   * connection or asset request is made.
+   *
    * @param startOptions - Configuration options for starting the app
    */
   init(startOptions: AppStartOptions) {
     if (isNullish(startOptions.token) || isEmptyString(startOptions.token)) {
       throw new Error(formatErrorMessage(ErrorMessages.INVALID_TOKEN, startOptions.token));
     }
+
     if (this.startOptions.token !== startOptions.token) {
       this.reset();
     }
+
+    if (!this.sdkEnv) {
+      // Throws on any invalid field; nothing below has run for this round, so
+      // no request can leave. configure() builds the round's transport pinned
+      // to the selected WS_URI before any identify() can connect.
+      const env = resolveSdkEnv();
+      this.sdkEnv = env;
+      activateSdkEnv(env);
+      this.socketService.configure(env.wsUri);
+    }
+
     this.startOptions = Object.assign({}, startOptions);
   }
 
@@ -222,15 +254,26 @@ export class UsertourCore extends Evented {
       throw new Error(formatErrorMessage(ErrorMessages.INVALID_USER_ID, userId));
     }
 
-    // Reset if user ID has changed
+    // Reset if user ID has changed. Same init round: the frozen endpoints and
+    // the transport configuration are kept; only the identity/session state is
+    // torn down so the new user connects through the same WS_URI.
     if (this.externalUserId !== externalUserId) {
-      this.reset();
+      this.resetForIdentityChange();
     }
 
     // Start monitors (idempotent, safe to call multiple times)
     this.startConditionsMonitor();
     this.startURLMonitor();
     this.startTrackerMonitor();
+    // The DOM-loaded handler that normally kicks off UI initialization only
+    // fires once and may have run before any init() (the SDK must not request
+    // CSS on load). Start the UI for this round explicitly; initialize() is
+    // idempotent while a run is in flight and cheap when already ready. Guard
+    // on the round config: identify() after a bare reset() (before the next
+    // init() selected endpoints) must not make an asset request.
+    if (this.sdkEnv) {
+      this.ensureUIManagerInitialized().catch(() => undefined);
+    }
 
     // Set externalUserId synchronously, BEFORE any await: callers composing
     // identify() with group()/track() via Promise.all (or back-to-back stub
@@ -1018,8 +1061,10 @@ export class UsertourCore extends Evented {
    */
   async preview(startOptions: AppStartOptions & { userId: string }) {
     this.startOptions = Object.assign({}, startOptions);
-    //reset
-    this.reset();
+    // Preview is an identity switch inside the same page session: keep the
+    // frozen endpoints (the builder page configured them) and reuse the
+    // transport, tearing down only the previous identity's session state.
+    this.resetForIdentityChange();
   }
 
   /**
@@ -1030,9 +1075,33 @@ export class UsertourCore extends Evented {
   }
 
   /**
-   * Resets the application state
+   * Resets the application state.
+   *
+   * Public teardown (also reached via init() with a new token): the active
+   * init() round ends completely, including its frozen endpoint config. Any
+   * stylesheet load or reconnect queued for that round is cancelled before it
+   * can issue a request; the next init() re-reads window.USERTOURJS_ENV_VARS
+   * and selects fresh endpoints.
    */
   reset() {
+    this.teardownRound({ keepEnv: false });
+  }
+
+  /**
+   * Identity switch inside the SAME init() round (identify() of another user,
+   * or preview()). Endpoints stay frozen and the transport is reused, so the
+   * new identity reconnects through this round's WS_URI rather than dropping
+   * the config mid-identify.
+   */
+  private resetForIdentityChange() {
+    this.teardownRound({ keepEnv: true });
+  }
+
+  private teardownRound(options: { keepEnv: boolean }) {
+    // Cancel every delayed request of the round first: the UI manager stops a
+    // in-flight/retrying stylesheet load, the socket clears its timers so a
+    // queued reconnect cannot fire after teardown.
+    this.uiManager.cancelInitialization();
     // Cleanup user data
     this.cleanupUserData();
     // Cleanup activated tour
@@ -1072,6 +1141,14 @@ export class UsertourCore extends Evented {
     this.cleanupTimeManager();
     // Cleanup rules evaluator manager
     this.cleanupRulesEvaluatorManager();
+
+    if (!options.keepEnv) {
+      // The round's frozen endpoints die with the round: no queued stylesheet
+      // load or reconnect may resolve against the old (or a not-yet-selected
+      // new) configuration. The next init() re-reads the global.
+      this.sdkEnv = undefined;
+      resetSdkEnv();
+    }
   }
 
   // === Event Listeners Initialization ===
@@ -1094,6 +1171,13 @@ export class UsertourCore extends Evented {
    */
   private setupUIManagerInitialization() {
     this.once(SDKClientEvents.DOM_LOADED, () => {
+      // Loading the SDK must not request its stylesheets: the first UI init
+      // is gated on a live init() round. After reset() the once-handler has
+      // usually already fired, and identify() starts the UI itself; either way
+      // the CSS helpers resolve against the frozen round config.
+      if (!hasActiveSdkEnv()) {
+        return;
+      }
       // A final failure is already reported by the critical line; an
       // unhandled rejection would print a second one and get filed by the
       // host's error tracker.

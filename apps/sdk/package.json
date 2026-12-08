@@ -13,6 +13,8 @@
     "build:dev": "tsc && BROWSERSLIST_ENV=production vite build --mode development",
     "build:dev:iife": "tsc && BROWSERSLIST_ENV=legacy vite build --mode development",
     "test:sourcemaps": "node --test scripts/sourcemap-audit.test.mjs",
+    "test:env": "node --test --test-force-exit scripts/env-config.test.mjs",
+    "test": "node --test --test-force-exit scripts/sourcemap-audit.test.mjs scripts/env-config.test.mjs",
     "lint": "eslint src --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "gallery": "vite --config gallery/vite.config.ts",
     "gallery:build": "vite build --config gallery/vite.config.ts",

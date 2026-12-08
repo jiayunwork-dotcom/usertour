@@ -30,16 +30,16 @@ const SELF = fileURLToPath(import.meta.url);
 //
 // `--static-only` runs the static scan alone. The legacy IIFE build uses it:
 // its bundle is one file, so it has no chunk order for the boot check to
-// catch, but it bakes in the same env values the scan guards.
+// catch, but it must satisfy the same no-build-time-endpoint and source-map
+// rules as the chunked es2020 build.
 const STATIC_ONLY = process.argv.includes('--static-only');
 if (!process.env.SMOKE_MODE) {
-  // Static scan: no bundle file may contain the string `VITE_`. When a
-  // `VITE_*` var has a value at build time, vite substitutes the value and the
-  // NAME disappears from the output; the name surviving means the var was
-  // undefined and `import.meta.env.VITE_X` compiled to `({}).VITE_X` —
-  // runtime `undefined`. That is how the published 0.7.9 (built without
-  // apps/sdk/.env) shipped with the WS_URI and ASSETS_URI production
-  // fallbacks silently gone: CSS resolved to `<page-origin>/undefined/...`.
+  // Static scan: no build-time endpoint machinery may survive in a shipped
+  // bundle. Endpoint resolution is per-init() runtime config now: production
+  // builds define neither import.meta.env.VITE_* nor __USERTOUR_DEV_ENV__ (the
+  // dev-only .env fallback global), and usertour-env.ts's DEV branch is
+  // statically dropped. Any of these names in the output means the build
+  // pipeline re-introduced a build-time value path.
   const pkgVersion = JSON.parse(readFileSync(join(HERE, '../package.json'), 'utf8')).version;
   const distRoot = join(HERE, `../dist/${pkgVersion}`);
   const bundleFiles = [];
@@ -55,25 +55,35 @@ if (!process.env.SMOKE_MODE) {
     console.error(`smoke: no bundle under ${distRoot} — build first.`);
     process.exit(1);
   }
-  const leaked = bundleFiles.filter((f) => readFileSync(f, 'utf8').includes('VITE_'));
+  const forbiddenTokens = ['VITE_', '__USERTOUR_DEV_ENV__'];
+  const leaked = bundleFiles.filter((f) => {
+    const src = readFileSync(f, 'utf8');
+    return forbiddenTokens.some((token) => src.includes(token));
+  });
   if (leaked.length > 0) {
-    console.error('SMOKE FAIL [env-vars] — unreplaced VITE_* env vars in the bundle:');
+    console.error(
+      'SMOKE FAIL [env-vars] — build-time endpoint machinery found in the bundle (VITE_* / __USERTOUR_DEV_ENV__):',
+    );
     for (const f of leaked) {
       const src = readFileSync(f, 'utf8');
-      const i = src.indexOf('VITE_');
-      console.error(`   ${f}`);
-      console.error(`     ...${src.slice(Math.max(0, i - 40), i + 40)}...`);
+      for (const token of forbiddenTokens) {
+        const i = src.indexOf(token);
+        if (i >= 0) {
+          console.error(`   ${f} [${token}]`);
+          console.error(`     ...${src.slice(Math.max(0, i - 40), i + 40)}...`);
+        }
+      }
     }
     console.error(
-      '   Build with apps/sdk/.env present (see .env.example) so every VITE_* var has a value.',
+      '   Production builds must resolve WS_URI/ASSETS_URI at usertour.init() time only; see src/core/usertour-env.ts.',
     );
     process.exit(1);
   }
-  // Static scan: no endpoint on this machine baked in as a fallback. `vite
-  // build` reads .env.production over .env; without it, a developer's .env
-  // (pointing at localhost) gives the bundle a WS_URI / ASSETS_URI that a
-  // hosted customer page, which sets no USERTOURJS_ENV_VARS, would use: the
-  // SDK connects to the visitor's own machine and loads nothing.
+  // Static scan: no endpoint on this machine baked in as a fallback. Endpoints
+  // come from window.USERTOURJS_ENV_VARS at init() (falling back to the page
+  // origin), so a localhost/ws-local URL in the output can only be a leaked
+  // developer .env value — a hosted customer page would then connect to the
+  // visitor's own machine and load nothing.
   // SMOKE_ALLOW_LOCAL_ENDPOINTS=1 lets a local build (for the e2e suite) pass.
   const LOCAL_ENDPOINT = /\b(?:https?|wss?):\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])\b/;
   if (process.env.SMOKE_ALLOW_LOCAL_ENDPOINTS !== '1') {
@@ -88,7 +98,7 @@ if (!process.env.SMOKE_MODE) {
         console.error(`     ...${src.slice(Math.max(0, m.index - 40), m.index + 60)}...`);
       }
       console.error(
-        '   Build for release with apps/sdk/.env.production present, or set SMOKE_ALLOW_LOCAL_ENDPOINTS=1 for a local-only build.',
+        '   A production bundle must not bake in a local endpoint: release builds resolve WS_URI/ASSETS_URI at usertour.init() time, or set SMOKE_ALLOW_LOCAL_ENDPOINTS=1 for a local-only build.',
       );
       process.exit(1);
     }

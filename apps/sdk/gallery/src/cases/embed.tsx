@@ -1,7 +1,7 @@
 import { DEFAULT_EMBED_DATA } from '@usertour/constants';
 import { EmbedPlacement } from '@usertour/types';
 import { ContentEditorSerialize, EmbedPreview, EmbedRoot, InlineContainer } from '@usertour/widget';
-import { getUserTourCss } from '@/core/usertour-env';
+import { getGalleryUserTourCss } from '../env';
 import { oneLine } from '../fixtures/content';
 import { BlankPageWithReset } from './hosts';
 import type { CaseParams, GalleryCase } from './types';
@@ -13,7 +13,7 @@ import type { CaseParams, GalleryCase } from './types';
  */
 const BuilderPage = () => (
   <>
-    <link rel="stylesheet" href={getUserTourCss()} />
+    <link rel="stylesheet" href={getGalleryUserTourCss()} />
     <BlankPageWithReset />
   </>
 );

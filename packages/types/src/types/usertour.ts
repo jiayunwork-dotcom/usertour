@@ -311,8 +311,23 @@ export interface Deferred {
   reject: (e: any) => void;
 }
 
+/**
+ * Host-provided SDK endpoint configuration. Read exactly once per
+ * usertour.init() round (never at script load); each field may be omitted or
+ * set to an empty string to take the page-origin default. See
+ * apps/sdk/src/core/usertour-env.ts for the validation contract.
+ */
+export interface UsertourEnvVars {
+  /** Absolute http(s)/ws(s) URL, optionally carrying a path prefix. */
+  WS_URI?: string;
+  /** Absolute http(s) URL, optionally carrying a path prefix. */
+  ASSETS_URI?: string;
+  /** Loader-only knobs (bundle URLs, browser target); ignored by the SDK core. */
+  [key: string]: unknown;
+}
+
 export interface WindowWithUsertour extends Window {
   usertour?: Usertour;
   USERTOURJS_QUEUE?: [string, Deferred | null, any[]][];
-  USERTOURJS_ENV_VARS?: Record<string, any>;
+  USERTOURJS_ENV_VARS?: UsertourEnvVars;
 }

@@ -34,7 +34,7 @@ import {
   SdkCapability,
 } from '@usertour/types';
 import { Socket, logger, timerManager } from '@/utils';
-import { getSdkVersion, getWsUri } from '@/core/usertour-env';
+import { getSdkVersion } from '@/core/usertour-env';
 import { WEBSOCKET_NAMESPACES_V2 } from '@usertour/constants';
 import { getClientContext } from '@/core/usertour-helper';
 import {
@@ -173,7 +173,12 @@ export interface IUsertourSocket {
  */
 export class UsertourSocket implements IUsertourSocket {
   // === Properties ===
-  private socket: Socket;
+  // The transport is created lazily by configure() at usertour.init() time so
+  // merely loading the SDK opens no connection, and every init round gets a
+  // fresh Socket.IO transport pinned to that round's resolved WS_URI. A
+  // reconnect after a network drop therefore can never drift to a newer
+  // window.USERTOURJS_ENV_VARS value.
+  private socket: Socket | undefined;
   private authCredentials: SocketAuthData | undefined;
   private inBatch = false;
   private readonly BATCH_TIMEOUT = 50; // ms
@@ -215,11 +220,29 @@ export class UsertourSocket implements IUsertourSocket {
   private readonly replay = new ReplayRegistry<UpsertUserDto | UpsertCompanyDto>();
   private writeReplayedListener: ((write: ReplayedWrite) => void) | null = null;
 
-  // === Constructor ===
-  constructor() {
+  // No constructor: loading the SDK must not open a WebSocket. The transport
+  // is created lazily in configure(), called from UsertourCore.init() after
+  // the endpoint configuration has been validated.
+
+  /**
+   * Create the Socket.IO transport for one init() round. Called from
+   * UsertourCore.init() (including the first round after a reset). Any
+   * transport from a previous round is torn down first, so a reconnect can
+   * only ever target the WS_URI this round selected.
+   */
+  configure(wsUri: string): void {
+    if (this.socket) {
+      // Defensive: init() tears the previous round down via disconnect()
+      // before re-configuring, but never leave two transports alive.
+      this.disconnect();
+    }
+    this.connectionState = 'idle';
+    this.reconnectAttempt = 0;
+    this.hadConnected = false;
+
     // Create socket instance but don't auto-connect
     this.socket = new Socket({
-      wsUri: getWsUri(),
+      wsUri,
       namespace: WEBSOCKET_NAMESPACES_V2,
       socketConfig: {
         autoConnect: false,
@@ -253,7 +276,7 @@ export class UsertourSocket implements IUsertourSocket {
           type: 'connect_error',
           retryable: isRetryableHandshakeError(error),
           // false once Socket.IO gave the socket up (a handshake rejection)
-          active: this.socket.isActive(),
+          active: this.socket?.isActive() ?? false,
         },
         error,
       ),
@@ -277,6 +300,12 @@ export class UsertourSocket implements IUsertourSocket {
    *    current socket, then starts a fresh connect with the new credentials.
    */
   setAuth(externalUserId: string, token: string, identityToken?: string): void {
+    // configure() runs inside init(), before any identify()/setAuth() call; a
+    // missing transport means this call landed outside an active init round.
+    if (!this.socket) {
+      log.warn('setAuth() called before usertour.init(); ignoring the call');
+      return;
+    }
     const identityChanged = this.requiresReconnect(externalUserId, token);
     if (identityChanged) {
       log.info('Credentials changed; reconnecting');
@@ -331,7 +360,7 @@ export class UsertourSocket implements IUsertourSocket {
    * starts the next (ADR 0018 §1).
    */
   private reconnectForIdentityToken(): void {
-    if (this.socket.isConnected()) {
+    if (!this.socket || this.socket.isConnected()) {
       return;
     }
     log.info('Identity token changed while disconnected; reconnecting');
@@ -350,6 +379,9 @@ export class UsertourSocket implements IUsertourSocket {
    * timer hanging once cleared.
    */
   private ensureConnecting(): void {
+    if (!this.socket) {
+      return;
+    }
     this.applyConnectionSignal({ type: 'connect_requested', hadConnected: this.hadConnected });
     if (this.socket.isConnected() || this.connecting) {
       return;
@@ -386,13 +418,15 @@ export class UsertourSocket implements IUsertourSocket {
     this.connecting = false;
     timerManager.clearTimeout(this.CONNECT_TIMEOUT_ID);
     if (this.connectListener) {
-      this.socket.off('connect', this.connectListener);
+      this.socket?.off('connect', this.connectListener);
       this.connectListener = null;
     }
   }
 
   /**
-   * Disconnect socket and clear auth credentials
+   * Disconnect socket and clear auth credentials. Safe to call before
+   * configure(): reset() runs at every init() and on teardown, including
+   * rounds that never established a transport.
    */
   disconnect(): void {
     log.info('Disconnecting and clearing credentials');
@@ -415,8 +449,8 @@ export class UsertourSocket implements IUsertourSocket {
 
     // Disconnect the socket; what was buffered for it belongs to the session
     // that just ended.
-    this.socket.disconnect();
-    this.socket.discardBuffered();
+    this.socket?.disconnect();
+    this.socket?.discardBuffered();
 
     // Clear auth credentials
     this.authCredentials = undefined;
@@ -964,6 +998,13 @@ export class UsertourSocket implements IUsertourSocket {
     timerManager.setTimeout(
       this.RECONNECT_TIMEOUT_ID,
       () => {
+        // reset() clears this timer and disconnects; guard anyway so a
+        // callback that races teardown can never touch a gone transport —
+        // a queued reconnect belongs to the round that scheduled it and must
+        // not fire into the next one.
+        if (!this.socket) {
+          return;
+        }
         // Active covers connected and in flight: a host call may have
         // started the connection meanwhile.
         if (this.socket.isActive() || !this.authCredentials) {

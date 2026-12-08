@@ -39,6 +39,11 @@ export class UsertourUIManager extends Evented {
   private root?: ReactDOM.Root;
   private isInitializing = false;
   private readonly config: Required<UIManagerConfig>;
+  // Round epoch. Incremented by cancelInitialization() on every reset(): every
+  // in-flight initialize() and every queued/retrying stylesheet load captured
+  // an earlier value and bails at its next checkpoint WITHOUT issuing another
+  // request, so a round's delayed CSS work can never fire after teardown.
+  private roundEpoch = 0;
 
   // === Constructor ===
   constructor(config: UIManagerConfig = {}) {
@@ -67,13 +72,24 @@ export class UsertourUIManager extends Evented {
       });
     }
 
+    const epoch = this.roundEpoch;
     this.isInitializing = true;
 
     // Retry the entire initialization process to ensure success
     for (let attempt = 1; attempt <= this.config.maxRetries; attempt++) {
+      // A reset() between retries ends this round: stop silently and make no
+      // further requests. A later round starts its own initialize() run.
+      if (epoch !== this.roundEpoch) {
+        this.isInitializing = false;
+        return false;
+      }
       try {
         // Step 1: Ensure stylesheet is loaded
-        await this.ensureStylesheet();
+        await this.ensureStylesheet(epoch);
+        if (epoch !== this.roundEpoch) {
+          this.isInitializing = false;
+          return false;
+        }
         // Step 2: Initialize UI
         this.initializeUI(props);
         // Success
@@ -81,6 +97,10 @@ export class UsertourUIManager extends Evented {
         this.trigger(SDKClientEvents.INITIALIZATION_COMPLETE);
         return true;
       } catch (error) {
+        if (epoch !== this.roundEpoch) {
+          this.isInitializing = false;
+          return false;
+        }
         const isLastAttempt = attempt >= this.config.maxRetries;
         if (isLastAttempt) {
           // Always visible (ADR 0019 §2): nothing will render on this page and
@@ -102,6 +122,23 @@ export class UsertourUIManager extends Evented {
     // This should never be reached, but TypeScript requires it
     this.isInitializing = false;
     return false;
+  }
+
+  /**
+   * Cancel every in-flight or queued initialization of the current round.
+   * Called from UsertourCore's reset path BEFORE the socket disconnects, so a
+   * stylesheet load waiting on the network or a queued retry cannot issue
+   * another request for a round that has already ended.
+   */
+  cancelInitialization(): void {
+    this.roundEpoch += 1;
+    if (this.isInitializing) {
+      this.isInitializing = false;
+      // Release any caller waiting on the previous run's completion.
+      this.trigger(SDKClientEvents.INITIALIZATION_FAILED, new Error('Usertour reset'));
+    }
+    this.cleanupRoot();
+    this.cleanupContainer();
   }
 
   /**
@@ -150,13 +187,19 @@ export class UsertourUIManager extends Evented {
   // === Stylesheet Loading ===
   /**
    * Ensures stylesheet is loaded
+   * @param epoch - The round epoch captured by the running initialize(); a
+   *   reset() during the (up to 30s) network wait invalidates it so the next
+   *   retry checkpoint never issues another request.
    * @throws Error if stylesheet loading fails
    */
-  private async ensureStylesheet(): Promise<void> {
+  private async ensureStylesheet(epoch: number): Promise<void> {
     const doc = this.ensureDocument();
     const cssFile = getMainCss();
 
     const success = await loadStylesheet(cssFile, doc);
+    if (epoch !== this.roundEpoch) {
+      throw new Error('Usertour round ended while loading the stylesheet');
+    }
     if (!success) {
       throw new Error(ErrorMessages.FAILED_TO_LOAD_CSS);
     }

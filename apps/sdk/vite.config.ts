@@ -15,7 +15,7 @@ import uglify from 'rollup-plugin-uglify';
 import { visualizer } from 'rollup-plugin-visualizer';
 import tailwindcss from 'tailwindcss';
 import type { UserConfigExport } from 'vite';
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import mkcert from 'vite-plugin-mkcert';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
 
@@ -219,18 +219,42 @@ export default defineConfig(({ command, mode }) => {
 
   const cssPaths = getCssPaths(version, folderName);
 
+  // __USERTOUR_DEV__ is a plain compile-time boolean (not import.meta.env.DEV):
+  // the IIFE pipeline lowers the code through Babel before Uglify, which does
+  // not fold an import.meta.env object literal, whereas `if(false){…}` is
+  // removed by every minifier in both pipelines. The dev-fallback branch and
+  // the __USERTOUR_DEV_ENV__ global therefore exist ONLY in dev-server and
+  // build:dev outputs.
   const commonDefine = {
     USERTOUR_APP_VERSION: JSON.stringify(version),
     USERTOUR_APP_MAIN_CSS: JSON.stringify(cssPaths.main),
     USERTOUR_APP_USER_TOUR_CSS: JSON.stringify(cssPaths.usertour),
+    __USERTOUR_DEV__: JSON.stringify(isDevelopment),
   };
+
+  // The VITE_* values from apps/sdk/.env reach the SDK ONLY through this dev
+  // global, and only when __USERTOUR_DEV__ is true. usertour-env.ts reads it
+  // inside the `if (__USERTOUR_DEV__)` branch, so the two production builds
+  // get the branch (and this identifier) statically removed: neither the
+  // values, the var names nor any build-time endpoint can be baked into a
+  // /sdk/ artifact. Defining this global in production would re-introduce
+  // exactly the build-time endpoint leak the smoke scan guards against.
+  const devDefine = isDevelopment
+    ? {
+        ...commonDefine,
+        __USERTOUR_DEV_ENV__: JSON.stringify({
+          WS_URI: loadEnv(mode, __dirname).VITE_WS_URI ?? '',
+          ASSETS_URI: loadEnv(mode, __dirname).VITE_ASSETS_URI ?? '',
+        }),
+      }
+    : commonDefine;
 
   // Development configuration
   if (!isBuild) {
     return {
       plugins: [react(), mkcert()],
       ...baseConfig,
-      define: commonDefine,
+      define: devDefine,
       server: {
         port: 5173,
         https: false,
@@ -251,7 +275,7 @@ export default defineConfig(({ command, mode }) => {
     return {
       ...baseConfig,
       plugins: createBuildPlugins(env),
-      define: commonDefine,
+      define: devDefine,
       build: {
         ...baseConfig.build,
         lib: {
@@ -268,7 +292,7 @@ export default defineConfig(({ command, mode }) => {
   return {
     ...baseConfig,
     plugins: createBuildPlugins(env),
-    define: commonDefine,
+    define: devDefine,
     build: {
       ...baseConfig.build,
       lib: {

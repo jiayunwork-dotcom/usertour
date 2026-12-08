@@ -67,12 +67,17 @@ export default defineConfig({
       '@': resolve(sdkRoot, 'src'),
     },
   },
-  // Mirrors the SDK's own `commonDefine`, so getMainCss()/getUserTourCss()
-  // resolve to the versioned paths above.
+  // Mirrors the SDK's own build defines (see ../vite.config.ts): the versioned
+  // CSS paths getMainCss()/getUserTourCss() combine, and the SDK source reads
+  // __USERTOUR_DEV__ / __USERTOUR_DEV_ENV__ under a dev-only branch. The
+  // gallery is a dev-only host, so the flag is always true and its fallbacks
+  // point at this same origin.
   define: {
     USERTOUR_APP_VERSION: JSON.stringify(pkg.version),
     USERTOUR_APP_MAIN_CSS: JSON.stringify(`${cssBasePath}/index.css`),
     USERTOUR_APP_USER_TOUR_CSS: JSON.stringify(`${cssBasePath}/usertour.css`),
+    __USERTOUR_DEV__: JSON.stringify(true),
+    __USERTOUR_DEV_ENV__: JSON.stringify({ WS_URI: '', ASSETS_URI: '' }),
   },
   server: {
     host: '127.0.0.1',
