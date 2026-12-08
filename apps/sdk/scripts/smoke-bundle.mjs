@@ -17,6 +17,7 @@ import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
+import { auditDist, formatFindings } from './sourcemap-lib.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
@@ -92,6 +93,34 @@ if (!process.env.SMOKE_MODE) {
       process.exit(1);
     }
   }
+
+  // Source-map publication audit (read-only; never touches dist). Runs over
+  // EVERY format present under dist/<version>, so building only es2020 or only
+  // legacy still checks whatever is on disk. It enforces the release contract:
+  //  - each script's sourceMappingURL must point at a map produced by this
+  //    build that exists and parses (external file or inline data URI);
+  //  - map mappings must decode to real source indices and line/columns, and
+  //    apps/sdk/src sources must be embedded verbatim (a content swap inside
+  //    an SDK-owned entry — even with unchanged name/line/column — fails);
+  //  - no source entry owned by a packages/** package with private:true may
+  //    carry sourcesContent (entry-by-entry, maps mixing SDK and private
+  //    sources included);
+  //  - any artifact reaching the 32 MiB ceiling is reported and rejected.
+  // All output here is paths/codes only — never source text.
+  const sourceMapAudit = auditDist(distRoot);
+  if (sourceMapAudit.findings.length > 0) {
+    console.error('SMOKE FAIL [sourcemaps] — published source-map audit failed:');
+    for (const line of formatFindings(sourceMapAudit.findings)) console.error(line);
+    console.error(
+      '   Fix the build so referenced maps resolve and private workspace package sources are stripped ' +
+        '(scripts/sanitize-sourcemaps.mjs runs automatically after vite build), then rebuild.',
+    );
+    process.exit(1);
+  }
+  console.log(
+    `smoke OK [sourcemaps] — ${sourceMapAudit.jsFiles.length} script(s) under ${distRoot}: maps resolve, mappings locate original files/lines/columns, SDK sources embedded, no private-package source content.`,
+  );
+
   if (STATIC_ONLY) {
     console.log(`smoke OK [static] — ${bundleFiles.length} bundle files scanned.`);
     process.exit(0);

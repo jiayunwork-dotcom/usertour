@@ -8,10 +8,11 @@
   "private": true,
   "scripts": {
     "dev": "vite",
-    "build": "tsc && BROWSERSLIST_ENV=production vite build && node scripts/smoke-bundle.mjs",
-    "build:iife": "tsc && BROWSERSLIST_ENV=legacy vite build && node scripts/smoke-bundle.mjs --static-only",
+    "build": "tsc && BROWSERSLIST_ENV=production vite build && node scripts/sanitize-sourcemaps.mjs && node scripts/smoke-bundle.mjs",
+    "build:iife": "tsc && BROWSERSLIST_ENV=legacy vite build && node scripts/sanitize-sourcemaps.mjs && node scripts/smoke-bundle.mjs --static-only",
     "build:dev": "tsc && BROWSERSLIST_ENV=production vite build --mode development",
     "build:dev:iife": "tsc && BROWSERSLIST_ENV=legacy vite build --mode development",
+    "test:sourcemaps": "node --test scripts/sourcemap-audit.test.mjs",
     "lint": "eslint src --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "gallery": "vite --config gallery/vite.config.ts",
     "gallery:build": "vite build --config gallery/vite.config.ts",
